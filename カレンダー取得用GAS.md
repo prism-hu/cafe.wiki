@@ -6,6 +6,15 @@
 > **正本について:** コードの正本は事務局ローカルの `booking` リポジトリ（clasp で GAS に push）です。
 > このページは共有用のスナップショット（2026-08-18 時点）。編集の際は事務局までご連絡ください。
 > 二重管理を避けるため、GAS 本体をどこで管理するかは相談中です。
+>
+> **⚠️ 2026-08-18 に ken がサイネージ用の変更3点を GAS に直接デプロイ済み**（@7）。
+> booking リポジトリへの取り込みが必要です。変更内容は
+> [cafe#3 のコメント](https://github.com/prism-hu/cafe/issues/3)参照。本ページは取り込み前提で
+> **変更後のコード**を載せています。
+>
+> **⚠️ デプロイ時の注意:** Web アプリは `executeAs: USER_DEPLOYING` のため、別のアカウントで
+> `clasp deploy` すると実行ユーザーがその人に切り替わる。その人がスクリプトの OAuth 承認を
+> していないと `/exec` が 403 になる（2026-08-18 に発生。現在の実行者は ken のアカウント）。
 
 ## 前提
 
@@ -74,16 +83,18 @@ function updateBookingEvent_(eventId, booking, title, calendarId) {
 ## サイネージ判定 API（`Main.js` 抜粋）
 
 サイネージ（`cafe.prism-hu.org/signage/`）が **2分ごとに匿名アクセスでポーリング**する `doGet` です。
-応答にはイベントのタイトル原文・所属名を**含めません**（公開 API のため、種別3値に匿名化してから返します）。
+`today` は種別3値に匿名化した互換用フィールド、`todayFull` はタイムライン型ヘッダー用に
+label（種別プレフィックスを外したタイトル残り）を含みます。カレンダー自体が公開
+（LP に embed）でタイトル全文が誰でも読めるため、label を返しても新たな露出にはなりません。
 
 ```javascript
 // ===== サイネージ用 Web アプリ =====
 var SIGNAGE_BUFFER_MIN = 15; // 貸切・イベント開始の何分前から掲示に切り替えるか
 
-function signageState_() {
+function signageState_(dateStr) {
   var cfg = getConfig_();
   var now = Utilities.formatDate(new Date(), cfg.tz, "yyyy-MM-dd'T'HH:mm");
-  var today = now.slice(0, 10);
+  var today = dateStr || now.slice(0, 10);
   var events = listEventsOnDate_(today, cfg.tz, cfg.calendarId);
   var state = decideSignageMode(
     events, now, SIGNAGE_BUFFER_MIN, getForceSignageFlag_(), getOverrideUrl_()
@@ -91,15 +102,21 @@ function signageState_() {
   // バナー用の当日予定。匿名化（kind 3値・時刻のみ）は pure 側で行い、
   // タイトル原文はここから先に出さない
   state.today = buildTodaySchedule(events, now);
+  // タイムライン型ヘッダー用（終了済み込み・label 付き）。旧サイネージは today を
+  // 見続けるので、切替期間中も互換が保たれる
+  state.todayFull = buildTodayScheduleFull(events, today);
   return state;
 }
 
 // サイネージ（display.html）が2分毎にポーリングする。匿名アクセス可でデプロイするため、
 // 返すのは表示モードと終了時刻のみ。障害時は通常表示に倒す（掲示が固まる事故を防ぐ）。
-function doGet() {
+// 表示確認用に ?date=YYYY-MM-DD で対象日を切り替えられる（省略時は当日）
+function doGet(e) {
   var out;
   try {
-    out = signageState_();
+    var d = (e && e.parameter && /^\d{4}-\d{2}-\d{2}$/.test(e.parameter.date))
+      ? e.parameter.date : null;
+    out = signageState_(d);
   } catch (err) {
     console.error('doGet failed: ' + err);
     out = { mode: 'normal', until: null, overrideUrl: null };
@@ -118,13 +135,17 @@ function doGet() {
   "overrideUrl": null,
   "today": [
     { "start": "16:00", "end": "16:30", "kind": "private" }
+  ],
+  "todayFull": [
+    { "start": "16:00", "end": "16:30", "kind": "private", "label": "PRISM-HU" }
   ]
 }
 ```
 
 - `mode`: `normal`（ポスター巡回）/ `private`（貸切掲示）/ `open`（イベント掲示）/ `override`（臨時URL）
 - `until`: 掲示の終了時刻（`YYYY-MM-DDTHH:mm`）。normal では null
-- `today`: 当日の占有予定（上部バナー用）。`kind` は `private` / `open` / `partial` の3値。**終了済みの予定はサーバー側で除外済み**
+- `today`: 当日の占有予定（旧バナー互換用）。`kind` は `private` / `open` / `partial` の3値。**終了済みの予定はサーバー側で除外済み**
+- `todayFull`: ヘッダー用。**終了済みも含む**。`label` はタイトルから種別プレフィックスを外した残り。日跨ぎ・終日イベントは当日境界（`00:00`〜`24:00`）に丸める
 - 優先順位: 強制貸切フラグ > 臨時URL > 【貸切】 > 【イベント】 > 通常。区間は半開 `[start, end)`
 
 ## 判定の純粋ロジック（`pure/signage.js` 全文）
@@ -205,8 +226,37 @@ function buildTodaySchedule(events, now) {
   });
 }
 
+// タイムライン型ヘッダー用の当日予定。buildTodaySchedule と違い
+// - 終了済みも含む（ヘッダーが薄表示でタイムラインに残すため）
+// - label（タイトルから種別プレフィックスを外した残り）を含む
+// dateStr（'YYYY-MM-DD'）の日の外にはみ出す部分（日跨ぎ・終日イベント）は 00:00〜24:00 に
+// 丸める。HH:MM しか受け取らない表示側で end < start（幅が負・終日が終了済み扱い）に
+// なるのを防ぐため
+function buildTodayScheduleFull(events, dateStr) {
+  return events.map(function (e) {
+    var title = String(e.title || '');
+    var kind = null, label = '';
+    for (var i = 0; i < TODAY_KIND_PREFIX.length; i++) {
+      if (title.indexOf(TODAY_KIND_PREFIX[i].prefix) === 0) {
+        kind = TODAY_KIND_PREFIX[i].kind;
+        label = title.slice(TODAY_KIND_PREFIX[i].prefix.length).trim();
+        break;
+      }
+    }
+    if (!kind) return null;
+    var start = String(e.start) < dateStr + 'T00:00' ? '00:00' : String(e.start).slice(11);
+    var end = String(e.end) > dateStr + 'T23:59' ? '24:00' : String(e.end).slice(11);
+    return { start: start, end: end, kind: kind, label: label };
+  }).filter(Boolean).sort(function (a, b) {
+    return a.start < b.start ? -1 : (a.start > b.start ? 1 : 0);
+  });
+}
+
 if (typeof module !== 'undefined') {
-  module.exports = { decideSignageMode, addMinutes, sanitizeOverrideUrl, buildTodaySchedule };
+  module.exports = {
+    decideSignageMode, addMinutes, sanitizeOverrideUrl,
+    buildTodaySchedule, buildTodayScheduleFull
+  };
 }
 ```
 
